@@ -10,6 +10,7 @@ from typing import (
     Any,
     Callable,
     Literal,
+    NotRequired,
     Optional,
     TypedDict,
     Union,
@@ -23,20 +24,20 @@ from animgen.core.armature import Armature
 from animgen.core.types import AnimationFrame, TimeSeconds, Animation
 from animgen.utils.math import slerp_rotation_matrix
 from animgen.animation.kinematics import compute_forward_kinematics
-from animgen.animation.deformation import apply_mesh_deformation
+from animgen.animation.deformation import apply_mesh_deformation, ensure_trimesh
 
 
 AnimationCallback = Callable[..., Union[Animation, tuple[list[int], Animation]]]
 
 
-class AnimationCallbackData(TypedDict, total=False):
+class AnimationCallbackData(TypedDict):
     callback: AnimationCallback
     list_bones: list[int]
-    offset: TimeSeconds
-    timeline_offset: TimeSeconds
-    steer_rotation: Optional[Union[torch.Tensor, np.ndarray]]
-    args: tuple[Any, ...]
-    kwargs: dict[str, Any]
+    offset: NotRequired[TimeSeconds]
+    timeline_offset: NotRequired[TimeSeconds]
+    steer_rotation: NotRequired[Optional[Union[torch.Tensor, np.ndarray]]]
+    args: NotRequired[tuple[Any, ...]]
+    kwargs: NotRequired[dict[str, Any]]
 
 
 class AnimationClip:
@@ -360,7 +361,7 @@ class AnimationClip:
 
     def bake(
         self,
-        mesh: Optional[trimesh.Trimesh] = None,
+        mesh: Optional[Union[trimesh.Trimesh, trimesh.Scene]] = None,
         skin_weights: Optional[dict[str, np.ndarray]] = None,
         method: Literal["dqs", "lbs"] = "dqs",
     ) -> dict[TimeSeconds, trimesh.Trimesh]:
@@ -386,17 +387,15 @@ class AnimationClip:
             self.generate_animation()
 
         if mesh is None:
-            if hasattr(self.armature, "mesh") and isinstance(
-                self.armature.mesh, trimesh.Trimesh
-            ):
-                mesh = self.armature.mesh
+            armature_mesh = getattr(self.armature, "mesh", None)
+            if isinstance(armature_mesh, trimesh.Trimesh):
+                mesh = armature_mesh
             else:
                 raise ValueError(
                     "A trimesh.Trimesh must be provided to bake the animation."
                 )
 
-        if isinstance(mesh, trimesh.Scene):
-            mesh = mesh.to_mesh()
+        resolved_mesh = ensure_trimesh(mesh)
 
         if skin_weights is None:
             skin_weights = self.skin_weights
@@ -413,7 +412,7 @@ class AnimationClip:
             rotations, positions = compute_forward_kinematics(self.armature, frame)
             heads = {b_id: pos[0] for b_id, pos in positions.items()}
             deformed = apply_mesh_deformation(
-                mesh=mesh,
+                mesh=resolved_mesh,
                 armature=self.armature,
                 global_bone_rotations=rotations,
                 global_bone_heads=heads,
