@@ -9,13 +9,21 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Sequence, cast
 
+import networkx as nx
+import numpy as np
+import torch
+import trimesh
+
+from animgen.animation.straight import straighten
 from animgen.core.models.fish import FishModels
 from animgen.core.models.model import BaseModelClass
 from animgen.core.models.serpentine import SerpentineModels
-from animgen.animation.straight import straighten
+from animgen.core.spline import Spline
 from animgen.io.model_input import load_model
+from animgen.rigging.mesh_contraction import extract_skeleton
+from animgen.rigging.refine_skelaton import refine_and_center_skeleton_iterative
 
 
 def _print_banner() -> None:
@@ -25,6 +33,109 @@ def _print_banner() -> None:
         "  animgen: Procedural Animation Generation Framework      \n"
         "==========================================================\033[0m"
     )
+
+
+def _resolve_prompts_and_embeddings(
+    args: argparse.Namespace,
+) -> tuple[list[str] | None, Path | None]:
+    """Resolves anatomical prompts and optional precomputed text embeddings."""
+    default_embedding = Path("./models_cache/fixtures/sam3_text_embeddings.pt")
+    prompts_embedding = (
+        Path(args.prompts_embedding)
+        if args.prompts_embedding
+        else (default_embedding if default_embedding.exists() else None)
+    )
+
+    prompts = args.prompts
+    if prompts is None and prompts_embedding is None:
+        prompts = ["dorsal fin", "caudal fin"] if args.species == "fish" else ["body"]
+
+    return prompts, prompts_embedding
+
+
+def _build_pipeline(
+    base_model: BaseModelClass,
+    args: argparse.Namespace,
+) -> FishModels | SerpentineModels:
+    """Instantiates the requested organism rigging/animation pipeline."""
+    prompts, prompts_embedding = _resolve_prompts_and_embeddings(args)
+
+    if args.species == "fish":
+        return FishModels(
+            model=base_model,
+            prompts=prompts,
+            prompts_embedding_path=prompts_embedding,
+            straighten_mesh=not getattr(args, "no_straighten", False),
+        )
+    if args.species == "serpentine":
+        n_bones = args.n_bones if getattr(args, "n_bones", None) else 20
+        return SerpentineModels(
+            model=base_model,
+            prompts=prompts,
+            prompts_embedding_path=prompts_embedding,
+            n_bones=n_bones,
+        )
+    raise ValueError(
+        f"Unsupported species '{args.species}'. Choose 'fish' or 'serpentine'."
+    )
+
+
+def _extract_spine_points(mesh: trimesh.Trimesh) -> Spline | np.ndarray:
+    """Extracts an ordered 1D centerline spine from a mesh for straightening."""
+    skel_v, skel_e = cast(
+        tuple[np.ndarray, np.ndarray],
+        extract_skeleton(
+            mesh,
+            max_iters=20,
+            threshold=0.5,
+            no_1d_collapses=True,
+            return_tuple=True,
+        ),
+    )
+    skel_v_final, skel_e_ref = refine_and_center_skeleton_iterative(
+        mesh.vertices,
+        skel_v,
+        skel_e,
+        max_edge_len=0.1,
+        num_iters=10,
+    )
+
+    graph = nx.Graph()
+    for u, v in skel_e_ref:
+        dist = float(np.linalg.norm(skel_v_final[u] - skel_v_final[v]))
+        graph.add_edge(u, v, weight=dist)
+
+    endpoints = [n for n in graph.nodes() if graph.degree(n) == 1]
+    longest_path: list[int] = []
+    max_path_len = -1.0
+
+    for i in range(len(endpoints)):
+        for j in range(i + 1, len(endpoints)):
+            u_node, v_node = endpoints[i], endpoints[j]
+            try:
+                path_len = nx.shortest_path_length(
+                    graph, source=u_node, target=v_node, weight="weight"
+                )
+                if path_len > max_path_len:
+                    max_path_len = path_len
+                    longest_path = nx.shortest_path(
+                        graph, source=u_node, target=v_node, weight="weight"
+                    )
+            except nx.NetworkXNoPath:
+                continue
+
+    if not longest_path:
+        longest_path = list(range(len(skel_v_final)))
+
+    ordered_verts = np.asarray(skel_v_final[longest_path], dtype=np.float32)
+    if len(ordered_verts) < 2:
+        raise ValueError("Could not extract a valid 1D centerline spine from the mesh.")
+
+    if len(ordered_verts) >= 4:
+        pts_t = [torch.tensor(v, dtype=torch.float32) for v in ordered_verts]
+        return Spline(pts_t, alpha=0.5, phantom_num_points=1)
+
+    return ordered_verts
 
 
 def cmd_process(args: argparse.Namespace) -> int:
@@ -50,49 +161,11 @@ def cmd_process(args: argparse.Namespace) -> int:
         f"{len(base_model.mesh.faces):,} faces"
     )
 
-    prompts_embedding = (
-        Path(args.prompts_embedding)
-        if args.prompts_embedding
-        else (
-            Path("./models_cache/fixtures/sam3_text_embeddings.pt")
-            if Path("./models_cache/fixtures/sam3_text_embeddings.pt").exists()
-            else None
-        )
-    )
-
-    prompts = args.prompts
-    if prompts is None and prompts_embedding is None:
-        if args.species == "fish":
-            prompts = ["dorsal fin", "caudal fin"]
-        else:
-            prompts = ["body"]
-
     print(f"\033[1;34m[*] Initializing {args.species.capitalize()} pipeline...\033[0m")
-    if args.species == "fish":
-        kwargs = {}
-        if args.no_straighten:
-            kwargs["straighten_mesh"] = False
-        pipeline = FishModels(
-            model=base_model,
-            prompts=prompts,
-            prompts_embedding_path=prompts_embedding,
-            **kwargs,
-        )
-    elif args.species == "serpentine":
-        kwargs = {}
-        if args.n_bones:
-            kwargs["n_bones"] = args.n_bones
-        pipeline = SerpentineModels(
-            model=base_model,
-            prompts=prompts,
-            prompts_embedding_path=prompts_embedding,
-            **kwargs,
-        )
-    else:
-        print(
-            f"\033[1;31mError: Unsupported species '{args.species}'. Choose 'fish' or 'serpentine'.\033[0m",
-            file=sys.stderr,
-        )
+    try:
+        pipeline = _build_pipeline(base_model, args)
+    except ValueError as err:
+        print(f"\033[1;31mError: {err}\033[0m", file=sys.stderr)
         return 1
 
     print("\033[1;34m[*] Running autorig and animation generation...\033[0m")
@@ -125,38 +198,10 @@ def cmd_autorig(args: argparse.Namespace) -> int:
     print(f"\033[1;34m[*] Loading model:\033[0m {model_path}")
     base_model = BaseModelClass(model_path)
 
-    prompts_embedding = (
-        Path(args.prompts_embedding)
-        if args.prompts_embedding
-        else (
-            Path("./models_cache/fixtures/sam3_text_embeddings.pt")
-            if Path("./models_cache/fixtures/sam3_text_embeddings.pt").exists()
-            else None
-        )
-    )
-
-    prompts = args.prompts
-    if prompts is None and prompts_embedding is None:
-        prompts = ["dorsal fin", "caudal fin"] if args.species == "fish" else ["body"]
-
-    if args.species == "fish":
-        pipeline = FishModels(
-            model=base_model,
-            prompts=prompts,
-            prompts_embedding_path=prompts_embedding,
-        )
-    elif args.species == "serpentine":
-        pipeline = SerpentineModels(
-            model=base_model,
-            prompts=prompts,
-            prompts_embedding_path=prompts_embedding,
-            n_bones=args.n_bones if args.n_bones else 20,
-        )
-    else:
-        print(
-            f"\033[1;31mError: Unsupported species '{args.species}'.\033[0m",
-            file=sys.stderr,
-        )
+    try:
+        pipeline = _build_pipeline(base_model, args)
+    except ValueError as err:
+        print(f"\033[1;31mError: {err}\033[0m", file=sys.stderr)
         return 1
 
     print("\033[1;34m[*] Running autorig...\033[0m")
@@ -189,8 +234,11 @@ def cmd_straighten(args: argparse.Namespace) -> int:
     print(f"\033[1;34m[*] Loading mesh:\033[0m {model_path}")
     mesh = load_model(model_path)
 
-    print(f"\033[1;34m[*] Straightening mesh along '{args.axis}' axis...\033[0m")
-    straightened_mesh = straighten(mesh, axis=args.axis)
+    print(
+        f"\033[1;34m[*] Extracting centerline spine and straightening along '{args.axis}' axis...\033[0m"
+    )
+    spine_points = _extract_spine_points(mesh)
+    straightened_mesh = straighten(mesh, spine_points=spine_points, axis=args.axis)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     straightened_mesh.export(str(output_path))
@@ -217,12 +265,13 @@ def cmd_info(args: argparse.Namespace) -> int:
     print(f"  Vertices:     {len(mesh.vertices):,}")
     print(f"  Faces:        {len(mesh.faces):,}")
     print(f"  Watertight:   {mesh.is_watertight}")
-    print(
-        f"  Bounds Min:   [{mesh.bounds[0][0]:.3f}, {mesh.bounds[0][1]:.3f}, {mesh.bounds[0][2]:.3f}]"
-    )
-    print(
-        f"  Bounds Max:   [{mesh.bounds[1][0]:.3f}, {mesh.bounds[1][1]:.3f}, {mesh.bounds[1][2]:.3f}]"
-    )
+    if mesh.bounds is not None:
+        print(
+            f"  Bounds Min:   [{mesh.bounds[0][0]:.3f}, {mesh.bounds[0][1]:.3f}, {mesh.bounds[0][2]:.3f}]"
+        )
+        print(
+            f"  Bounds Max:   [{mesh.bounds[1][0]:.3f}, {mesh.bounds[1][1]:.3f}, {mesh.bounds[1][2]:.3f}]"
+        )
     extents = mesh.extents
     print(f"  Extents:      [{extents[0]:.3f}, {extents[1]:.3f}, {extents[2]:.3f}]")
     print(
@@ -235,21 +284,28 @@ def cmd_info(args: argparse.Namespace) -> int:
             import pygltflib
 
             gltf = pygltflib.GLTF2().load(str(model_path))
-            print("\n\033[1;33m--- glTF Articulation & Animation ---\033[0m")
-            print(f"  Nodes:        {len(gltf.nodes)}")
-            print(f"  Meshes:       {len(gltf.meshes)}")
-            print(f"  Skins:        {len(gltf.skins)}")
-            if gltf.skins:
-                for i, s in enumerate(gltf.skins):
+            if gltf is not None:
+                nodes = gltf.nodes or []
+                meshes = gltf.meshes or []
+                skins = gltf.skins or []
+                animations = gltf.animations or []
+
+                print("\n\033[1;33m--- glTF Articulation & Animation ---\033[0m")
+                print(f"  Nodes:        {len(nodes)}")
+                print(f"  Meshes:       {len(meshes)}")
+                print(f"  Skins:        {len(skins)}")
+                for i, s in enumerate(skins):
+                    joints = s.joints or []
                     print(
-                        f"    Skin #{i}: {len(s.joints)} joints (skeleton root={s.skeleton})"
+                        f"    Skin #{i}: {len(joints)} joints (skeleton root={s.skeleton})"
                     )
-            print(f"  Animations:   {len(gltf.animations)}")
-            if gltf.animations:
-                for i, anim in enumerate(gltf.animations):
+                print(f"  Animations:   {len(animations)}")
+                for i, anim in enumerate(animations):
                     name = anim.name or f"anim_{i}"
+                    channels = anim.channels or []
+                    samplers = anim.samplers or []
                     print(
-                        f"    Anim #{i} ('{name}'): {len(anim.channels)} channels, {len(anim.samplers)} samplers"
+                        f"    Anim #{i} ('{name}'): {len(channels)} channels, {len(samplers)} samplers"
                     )
         except Exception as e:
             print(f"  (glTF inspection notice: {e})")
