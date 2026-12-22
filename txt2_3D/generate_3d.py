@@ -51,6 +51,7 @@ def generate_3d(
     # Make sure output folder exists inside project root
     output_dir = os.path.join(PROJECT_ROOT, output_dir)
     os.makedirs(output_dir, exist_ok=True)
+    runtime = not local
 
     # ------------------ IMAGE GENERATION ------------------
     if method == "genai":

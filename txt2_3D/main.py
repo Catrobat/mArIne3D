@@ -47,7 +47,7 @@ if __name__ == "__main__":
         runtime = False
         mesh_pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
             "models",
-            device=DEVICE
+            device=DEVICE_2
         )
 
         paint_pipeline = Hunyuan3DPaintPipeline.from_pretrained(
