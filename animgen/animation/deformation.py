@@ -12,6 +12,16 @@ import numpy as np
 import trimesh
 
 
+def ensure_trimesh(mesh: Union[trimesh.Trimesh, trimesh.Scene]) -> trimesh.Trimesh:
+    """Convert a Trimesh or Scene into a single Trimesh, raising if empty."""
+    if isinstance(mesh, trimesh.Scene):
+        converted = mesh.to_mesh()
+        if not isinstance(converted, trimesh.Trimesh) or len(converted.vertices) == 0:
+            raise ValueError("Scene does not contain a valid Trimesh geometry.")
+        return converted
+    return mesh
+
+
 def apply_dual_quaternion_skinning_deformation(
     mesh: Union[trimesh.Trimesh, trimesh.Scene],
     armature: Armature,
@@ -43,8 +53,7 @@ def apply_dual_quaternion_skinning_deformation(
     deformed_mesh : trimesh.Trimesh
         A new deformed trimesh.Trimesh geometry with preserved volume and details.
     """
-    if isinstance(mesh, trimesh.Scene):
-        mesh = mesh.to_mesh()
+    mesh = ensure_trimesh(mesh)
 
     v_rest = np.asarray(mesh.vertices, dtype=np.float64)
     num_verts = len(v_rest)
@@ -159,8 +168,7 @@ def apply_linear_blend_skinning_deformation(
     deformed_mesh : trimesh.Trimesh
         A new deformed trimesh.Trimesh geometry preserving original faces and visuals.
     """
-    if isinstance(mesh, trimesh.Scene):
-        mesh = mesh.to_mesh()
+    mesh = ensure_trimesh(mesh)
 
     v_rest = np.asarray(mesh.vertices, dtype=np.float64)
     num_verts = len(v_rest)
