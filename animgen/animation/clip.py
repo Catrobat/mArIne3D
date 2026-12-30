@@ -24,6 +24,11 @@ from animgen.core.types import AnimationFrame, TimeSeconds, Animation
 from animgen.utils.math import slerp_rotation_matrix
 from animgen.animation.kinematics import compute_forward_kinematics
 from animgen.animation.deformation import apply_mesh_deformation
+from animgen.animation.root_motion import (
+    RootMotion,
+    compute_root_motion,
+    compute_segment_inertia,
+)
 
 
 AnimationCallback = Callable[..., Union[Animation, tuple[list[int], Animation]]]
@@ -63,6 +68,7 @@ class AnimationClip:
         self.positions: dict[TimeSeconds, AnimationFrame] = {}
         self.animation_callbacks: list[AnimationCallbackData] = []
         self.baked_meshes: dict[TimeSeconds, trimesh.Trimesh] = {}
+        self.root_motion: Optional[RootMotion] = None
 
     @property
     def loopable(self) -> bool:
@@ -251,6 +257,7 @@ class AnimationClip:
 
         sorted_times = sorted(all_timestamps)
         self.positions.clear()
+        self.root_motion = None
 
         for t in sorted_times:
             frame_matrices = [
@@ -358,6 +365,61 @@ class AnimationClip:
 
         return self.positions[sorted_times[-1]]
 
+    def solve_root_motion(
+        self,
+        mesh: trimesh.Trimesh,
+        skin_weights: Optional[dict[str, np.ndarray]] = None,
+        added_mass: float = 1.0,
+        loop: Optional[bool] = None,
+    ) -> RootMotion:
+        """
+        Computes the root motion that conserves momentum and attaches it to the clip.
+
+        Without it the root joint stays in place and the body swings around it. Baking
+        and GLB export include the root motion once it has been solved.
+
+        Parameters
+        ----------
+        mesh : trimesh.Trimesh
+            The mesh in rest pose, used to estimate the inertia of the bones.
+        skin_weights : Optional[dict[str, np.ndarray]], default=None
+            Mapping from bone ID to per-vertex skin weights.
+            If None, self.skin_weights is used.
+        added_mass : float, default=1.0
+            Density of the fluid relative to the body. With 0.0 the body only recoils.
+        loop : Optional[bool], default=None
+            Whether to close the motion into a loop. If None, self.is_loopable is used.
+
+        Returns
+        -------
+        RootMotion
+            The root transform per keyframe and the displacement per cycle.
+        """
+        if not self.positions:
+            self.generate_animation()
+
+        if skin_weights is None:
+            skin_weights = self.skin_weights
+
+        if skin_weights is None:
+            raise ValueError(
+                "skin_weights must be provided to solve the root motion. "
+                "Please precompute skin weights (e.g., via animgen.rigging.skinning.compute_auto_skin_weights) "
+                "and pass them to solve_root_motion() or assign to clip.skin_weights."
+            )
+
+        inertia = compute_segment_inertia(
+            mesh, self.armature, skin_weights, added_mass=added_mass
+        )
+        self.root_motion = compute_root_motion(
+            self.armature,
+            self.positions,
+            inertia,
+            duration=self.duration,
+            loop=self.is_loopable if loop is None else loop,
+        )
+        return self.root_motion
+
     def bake(
         self,
         mesh: Optional[trimesh.Trimesh] = None,
@@ -410,7 +472,12 @@ class AnimationClip:
 
         self.baked_meshes.clear()
         for t, frame in self.positions.items():
-            rotations, positions = compute_forward_kinematics(self.armature, frame)
+            root_transform = (
+                self.root_motion.transforms[t] if self.root_motion is not None else None
+            )
+            rotations, positions = compute_forward_kinematics(
+                self.armature, frame, root_transform=root_transform
+            )
             heads = {b_id: pos[0] for b_id, pos in positions.items()}
             deformed = apply_mesh_deformation(
                 mesh=mesh,

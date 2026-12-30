@@ -15,6 +15,7 @@ import torch
 def compute_forward_kinematics(
     armature: Armature,
     frame: AnimationFrame,
+    root_transform: np.ndarray | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, tuple[np.ndarray, np.ndarray]]]:
     """
     Compute global rotations and posed joint positions for all bones in an armature.
@@ -29,6 +30,8 @@ def compute_forward_kinematics(
         The hierarchical armature structure containing bones and parent-child relationships.
     frame : AnimationFrame
         List of local 3x3 rotation matrices for each bone in `armature.bones_list`.
+    root_transform : (4, 4) np.ndarray | None, default=None
+        Rigid transform applied to the whole skeleton. If None, the root stays in place.
 
     Returns
     -------
@@ -57,6 +60,9 @@ def compute_forward_kinematics(
         if bone.parent is None:
             R_global = R_local
             h_pose = h_rest.copy()
+            if root_transform is not None:
+                R_global = root_transform[:3, :3] @ R_local
+                h_pose = root_transform[:3, :3] @ h_rest + root_transform[:3, 3]
             t_pose = h_pose + R_global @ (t_rest - h_rest)
         else:
             p_id = bone.parent.id

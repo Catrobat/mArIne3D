@@ -14,6 +14,12 @@ from animgen.animation.kinematics import (
     compute_forward_kinematics as forward_kinematics,
     successive_rotations,
 )
+from animgen.animation.root_motion import (
+    RootMotion,
+    SegmentInertia,
+    compute_root_motion,
+    compute_segment_inertia,
+)
 from animgen.animation.straight import (
     straighten,
     straighten_lateral,
@@ -33,6 +39,10 @@ __all__ = [
     "compute_forward_kinematics",
     "forward_kinematics",
     "successive_rotations",
+    "RootMotion",
+    "SegmentInertia",
+    "compute_root_motion",
+    "compute_segment_inertia",
     "straighten",
     "straighten_lateral",
     "build_bishop_frame",

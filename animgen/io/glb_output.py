@@ -368,7 +368,8 @@ def add_animation(
 ) -> pygltflib.GLTF2:
     """
     Attaches skeletal animation tracks (keyframes / rotation channels)
-    to a rigged GLTF2 object.
+    to a rigged GLTF2 object. Clips with solved root motion also get a
+    translation channel on their root bones.
 
     Parameters
     ----------
@@ -426,17 +427,22 @@ def add_animation(
     elif hasattr(animation, "armature") and animation.armature is not None:
         bones_list = animation.armature.bones_list
 
+    root_motion = getattr(animation, "root_motion", None)
+
     if bones_list:
         for b_idx, bone in enumerate(bones_list):
             if bone.id not in bone_to_node_idx:
                 continue
             node_idx = bone_to_node_idx[bone.id]
+            moves_root = root_motion is not None and bone.parent is None
 
             quats = []
             for t in timestamps:
                 frame = positions[t]
                 if b_idx < len(frame):
                     R = frame[b_idx]
+                    if moves_root:
+                        R = root_motion.transforms[t][:3, :3] @ np.asarray(R)
                     q = rotation_matrix_to_quaternion(R)
                     quats.append([float(q[1]), float(q[2]), float(q[3]), float(q[0])])
                 else:
@@ -469,6 +475,37 @@ def add_animation(
                     ),
                 )
             )
+
+            if moves_root:
+                head = np.array([*bone.head, 1.0], dtype=np.float64)
+                translations = np.array(
+                    [(root_motion.transforms[t] @ head)[:3] for t in timestamps],
+                    dtype=np.float32,
+                )
+                trans_bv = _append_binary_buffer(gltf, translations.tobytes())
+                trans_acc = _append_accessor(
+                    gltf,
+                    trans_bv,
+                    pygltflib.FLOAT,
+                    len(timestamps),
+                    pygltflib.VEC3,
+                )
+                samplers.append(
+                    pygltflib.AnimationSampler(
+                        input=time_acc,
+                        interpolation=pygltflib.ANIM_LINEAR,
+                        output=trans_acc,
+                    )
+                )
+                channels.append(
+                    pygltflib.AnimationChannel(
+                        sampler=len(samplers) - 1,
+                        target=pygltflib.AnimationChannelTarget(
+                            node=node_idx,
+                            path="translation",
+                        ),
+                    )
+                )
 
     gltf_anim = pygltflib.Animation(
         name=clip_name, channels=channels, samplers=samplers
