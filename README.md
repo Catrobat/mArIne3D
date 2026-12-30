@@ -438,6 +438,17 @@ pipeline.process()
 pipeline.export("sea_snake_swimming.glb")
 ```
 
+#### Momentum-Conserving Root Motion (Opt-In)
+By default the head joint stays in place and the body swings around it. `solve_root_motion` computes the recoil and the forward motion that follow from the change of body shape, and adds them to baked meshes and exported clips:
+```python
+weights = pipeline.model.skin_weights
+for clip in pipeline.model.animator.clips:
+    motion = clip.solve_root_motion(pipeline.model.mesh, weights)
+    print(clip.name, motion.stride)  # move the model by this once per cycle
+pipeline.export("sea_snake_root_motion.glb")
+```
+This is an animation heuristic based on added mass in an ideal fluid. It ignores the wake, so the stride is much shorter than that of a real animal.
+
 ---
 
 ### 7.3 Generative Text-to-3D Pipeline Execution
